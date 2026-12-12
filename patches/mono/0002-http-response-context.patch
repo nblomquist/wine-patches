@@ -1,0 +1,17 @@
+--- a/mcs/class/System/System.Net/HttpWebRequest.cs
++++ b/mcs/class/System/System.Net/HttpWebRequest.cs
+@@ -1010,10 +1010,12 @@
+ 
+ 					WebConnection.Debug ($"HWR GET RESPONSE LOOP: Req={ID} Op={operation?.ID} {auth_state.NtlmAuthState}");
+ 
+-					writeStream = await operation.GetRequestStreamInternal ();
++					// A caller of BeginGetResponse can synchronously wait on the
++					// UI thread. Completing the request must not require that thread.
++					writeStream = await operation.GetRequestStreamInternal ().ConfigureAwait (false);
+ 					await writeStream.WriteRequestAsync (cancellationToken).ConfigureAwait (false);
+ 
+-					stream = await operation.GetResponseStream ();
++					stream = await operation.GetResponseStream ().ConfigureAwait (false);
+ 
+ 					WebConnection.Debug ($"HWR RESPONSE LOOP #0: Req={ID} Op={operation?.ID} - {stream?.Headers != null}");
+ 

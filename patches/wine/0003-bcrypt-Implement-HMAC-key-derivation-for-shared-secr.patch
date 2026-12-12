@@ -1,0 +1,206 @@
+From d4d950fb3a52a48281427797647cab5085b82d5b Mon Sep 17 00:00:00 2001
+From: nblomquist <4588867+nblomquist@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:39:46 -0500
+Subject: [PATCH] bcrypt: Implement HMAC key derivation for shared secrets.
+
+Rebex fails TLS 1.3 key derivation with STATUS_NOT_SUPPORTED after ECDH. Feed the prefix, shared secret and suffix into the existing hash or HMAC implementation. Cover explicit and shared keys with P-256 test vectors. Both bcrypt suites passed, and Rebex connected to Gmail IMAP without login.
+---
+ dlls/bcrypt/bcrypt_main.c  | 79 ++++++++++++++++++++++----------------
+ dlls/bcrypt/tests/bcrypt.c | 39 +++++++++++++++++++
+ include/bcrypt.h           |  1 +
+ 3 files changed, 85 insertions(+), 34 deletions(-)
+
+diff --git a/dlls/bcrypt/bcrypt_main.c b/dlls/bcrypt/bcrypt_main.c
+index dfdc02f..b245365 100644
+--- a/dlls/bcrypt/bcrypt_main.c
++++ b/dlls/bcrypt/bcrypt_main.c
+@@ -4277,25 +4277,46 @@ static const struct algorithm *get_hash_from_desc( const BCryptBufferDesc *desc
+                 return NULL;
+             }
+         }
+-        else if (desc->pBuffers[i].BufferType == KDF_SECRET_PREPEND) continue;
++        else if (desc->pBuffers[i].BufferType == KDF_SECRET_PREPEND ||
++                 desc->pBuffers[i].BufferType == KDF_SECRET_APPEND ||
++                 desc->pBuffers[i].BufferType == KDF_HMAC_KEY) continue;
+         else FIXME( "buffer type %lu not supported\n", desc->pBuffers[i].BufferType );
+     }
+     return alg;
+ }
+ 
+ static NTSTATUS derive_key_hash( const struct secret *secret, const BCryptBufferDesc *desc, UCHAR *output,
+-                                 ULONG output_len, ULONG *ret_len )
++                                 ULONG output_len, ULONG *ret_len, BOOL hmac, ULONG flags )
+ {
+-    ULONG derived_key_len = secret->derived_key_len, secret_len = 0;
+     ULONG i, buffer_count = desc ? desc->cBuffers : 0;
+-    UCHAR *derived_key = secret->derived_key;
+-    const struct algorithm *alg;
+-    ULONG len;
+-    UCHAR hash[MAX_HASH_OUTPUT_BYTES];
++    const struct algorithm *base;
++    struct algorithm alg;
++    struct hash *hash;
++    UCHAR digest[MAX_HASH_OUTPUT_BYTES], *key = NULL;
++    ULONG len, key_len = 0;
+     NTSTATUS status;
+ 
+-    if (!(alg = get_hash_from_desc( desc ))) return STATUS_NOT_SUPPORTED;
+-    len = builtin_algorithms[alg->id].hash_length;
++    if (!(base = get_hash_from_desc( desc ))) return STATUS_NOT_SUPPORTED;
++    alg = *base;
++    if (hmac)
++    {
++        if (flags & ~KDF_USE_SECRET_AS_HMAC_KEY_FLAG) return STATUS_INVALID_PARAMETER;
++        alg.flags |= BCRYPT_ALG_HANDLE_HMAC_FLAG;
++        if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG)
++        {
++            key = secret->derived_key;
++            key_len = secret->derived_key_len;
++        }
++        for (i = 0; i < buffer_count; i++)
++        {
++            if (desc->pBuffers[i].BufferType != KDF_HMAC_KEY) continue;
++            if (key) return STATUS_INVALID_PARAMETER;
++            key = desc->pBuffers[i].pvBuffer;
++            key_len = desc->pBuffers[i].cbBuffer;
++            if (!key && key_len) return STATUS_INVALID_PARAMETER;
++        }
++    }
++    len = builtin_algorithms[alg.id].hash_length;
+ 
+     if (!output)
+     {
+@@ -4303,31 +4324,20 @@ static NTSTATUS derive_key_hash( const struct secret *secret, const BCryptBuffer
+         return STATUS_SUCCESS;
+     }
+ 
++    if ((status = create_hash( &alg, key, key_len, 0, &hash ))) return status;
+     for (i = 0; i < buffer_count; i++)
+-        if (desc->pBuffers[i].BufferType == KDF_SECRET_PREPEND) secret_len += desc->pBuffers[i].cbBuffer;
+-
+-    if (secret_len)
+-    {
+-        if (!(derived_key = malloc( secret_len + derived_key_len ))) return STATUS_NO_MEMORY;
+-
+-        derived_key_len = 0;
+-        for (i = 0; i < buffer_count; i++)
+-        {
+-            if (desc->pBuffers[i].BufferType != KDF_SECRET_PREPEND) continue;
+-            memcpy( derived_key + derived_key_len, desc->pBuffers[i].pvBuffer, desc->pBuffers[i].cbBuffer );
+-            derived_key_len += desc->pBuffers[i].cbBuffer;
+-        }
+-
+-        memcpy( derived_key + derived_key_len, secret->derived_key, secret->derived_key_len );
+-        derived_key_len += secret->derived_key_len;
+-    }
+-
+-    status = hash_single( alg, NULL, 0, derived_key, derived_key_len, hash );
+-    if (derived_key != secret->derived_key) free( derived_key );
+-    if (status) return status;
++        if (desc->pBuffers[i].BufferType == KDF_SECRET_PREPEND)
++            hash_data( hash, desc->pBuffers[i].pvBuffer, desc->pBuffers[i].cbBuffer );
++    hash_data( hash, secret->derived_key, secret->derived_key_len );
++    for (i = 0; i < buffer_count; i++)
++        if (desc->pBuffers[i].BufferType == KDF_SECRET_APPEND)
++            hash_data( hash, desc->pBuffers[i].pvBuffer, desc->pBuffers[i].cbBuffer );
++    finish_hash( hash, digest );
++    destroy_hash( hash );
+ 
+     len = min( len, output_len );
+-    memcpy( output, hash, len );
++    memcpy( output, digest, len );
++    SecureZeroMemory( digest, sizeof(digest) );
+ 
+     *ret_len = len;
+     return STATUS_SUCCESS;
+@@ -4356,14 +4366,15 @@ NTSTATUS WINAPI BCryptDeriveKey( BCRYPT_SECRET_HANDLE handle, const WCHAR *kdf,
+     const struct secret *secret = get_secret_object( handle );
+ 
+     TRACE( "%p, %s, %p, %p, %lu, %p, %#lx\n", secret, debugstr_w(kdf), desc, output, output_len, ret_len, flags );
+-    if (flags) FIXME( "ignoring flags %#lx\n", flags );
+-
+     if (!secret) return STATUS_INVALID_HANDLE;
+     if (!kdf || !ret_len) return STATUS_INVALID_PARAMETER;
+ 
++    if (!wcscmp( kdf, BCRYPT_KDF_HMAC ))
++        return derive_key_hash( secret, desc, output, output_len, ret_len, TRUE, flags );
++    if (flags) FIXME( "ignoring flags %#lx\n", flags );
+     if (!wcscmp( kdf, BCRYPT_KDF_HASH ))
+     {
+-        return derive_key_hash( secret, desc, output, output_len, ret_len );
++        return derive_key_hash( secret, desc, output, output_len, ret_len, FALSE, 0 );
+     }
+     if (!wcscmp( kdf, BCRYPT_KDF_RAW_SECRET ))
+     {
+diff --git a/dlls/bcrypt/tests/bcrypt.c b/dlls/bcrypt/tests/bcrypt.c
+index ab3f034..cb6a3f5 100644
+--- a/dlls/bcrypt/tests/bcrypt.c
++++ b/dlls/bcrypt/tests/bcrypt.c
+@@ -3535,6 +3535,44 @@ struct ecdh_test
+ 
+ static const UCHAR hash_prepend[][2] = {{0xca, 0xfe}, {0xf0, 0x0d}};
+ 
++static void test_ecdh_hmac(BCRYPT_SECRET_HANDLE secret)
++{
++    /* HMAC-SHA256("key", Z) and HMAC-SHA256(Z, "ab" || Z || "cd"),
++     * where Z is the big-endian P-256 shared secret. */
++    static const BYTE expected[] =
++    {
++        0xd0,0x38,0xa2,0x1b,0xe9,0x33,0x8d,0x1b,0xc9,0x49,0xab,0xa5,0xd8,0x48,0xca,0xff,
++        0xf3,0xca,0x45,0xed,0x33,0x8f,0x96,0x77,0x53,0xbf,0x91,0xa1,0x7e,0xd6,0x49,0x41
++    };
++    static const BYTE expected_shared[] =
++    {
++        0x4c,0x06,0x8c,0xac,0xe0,0x70,0x8f,0x09,0x64,0xf0,0x8e,0x19,0x27,0xce,0x12,0x59,
++        0x27,0x01,0x0e,0x4a,0x33,0x07,0xf7,0x10,0x16,0x39,0x8a,0x18,0x9b,0x51,0x48,0x5c
++    };
++    BCryptBuffer buffers[] =
++    {
++        {sizeof(BCRYPT_SHA256_ALGORITHM), KDF_HASH_ALGORITHM, (void *)BCRYPT_SHA256_ALGORITHM},
++        {3, KDF_HMAC_KEY, (void *)"key"},
++        {2, KDF_SECRET_PREPEND, (void *)"ab"}
++    };
++    BCryptBufferDesc desc = {BCRYPTBUFFER_VERSION, 2, buffers};
++    BYTE buf[33];
++    ULONG size;
++    NTSTATUS status;
++
++    status = BCryptDeriveKey(secret, BCRYPT_KDF_HMAC, &desc, NULL, 0, &size, 0);
++    ok(!status && size == 32, "status %#lx, size %lu\n", status, size);
++    status = BCryptDeriveKey(secret, BCRYPT_KDF_HMAC, &desc, buf, sizeof(buf), &size, 0);
++    ok(!status && size == 32 && !memcmp(buf, expected, 32), "status %#lx, size %lu\n", status, size);
++
++    buffers[1].BufferType = KDF_SECRET_APPEND;
++    buffers[1].pvBuffer = (void *)"cd";
++    buffers[1].cbBuffer = 2;
++    desc.cBuffers = ARRAY_SIZE(buffers);
++    status = BCryptDeriveKey(secret, BCRYPT_KDF_HMAC, &desc, buf, 16, &size, KDF_USE_SECRET_AS_HMAC_KEY_FLAG);
++    ok(!status && size == 16 && !memcmp(buf, expected_shared, 16), "status %#lx, size %lu\n", status, size);
++}
++
+ static void test_ECDH_alg(const struct ecdh_test *t)
+ {
+     BCryptBuffer hash_param_buffers[] =
+@@ -3686,6 +3724,7 @@ static void test_ECDH_alg(const struct ecdh_test *t)
+     free(buf);
+ 
+ raw_secret_end:
++    if (t->bitlen == 256) test_ecdh_hmac(secret);
+     status = BCryptDeriveKey(secret, BCRYPT_KDF_HASH, &hash_params, NULL, 0, &size, 0);
+     ok (status == STATUS_SUCCESS, "got %#lx\n", status);
+     if (status != STATUS_SUCCESS) goto derive_end;
+diff --git a/include/bcrypt.h b/include/bcrypt.h
+index c0ff617..d43af6d 100644
+--- a/include/bcrypt.h
++++ b/include/bcrypt.h
+@@ -481,6 +481,7 @@ typedef struct _BCRYPT_KEY_DATA_BLOB_HEADER
+ #define KDF_SECRET_PREPEND      0x01
+ #define KDF_SECRET_APPEND       0x02
+ #define KDF_HMAC_KEY            0x03
++#define KDF_USE_SECRET_AS_HMAC_KEY_FLAG 0x00000001
+ #define KDF_TLS_PRF_LABEL       0x04
+ #define KDF_TLS_PRF_SEED        0x05
+ #define KDF_SECRET_HANDLE       0x06
+-- 
+2.47.3
+

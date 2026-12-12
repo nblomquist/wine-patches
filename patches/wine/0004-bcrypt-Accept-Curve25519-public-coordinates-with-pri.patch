@@ -1,0 +1,95 @@
+From 780b040152ecab3c7ad2b86b5ba4e2b9d7b01866 Mon Sep 17 00:00:00 2001
+From: nblomquist <4588867+nblomquist@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 18:46:42 -0500
+Subject: [PATCH] bcrypt: Accept Curve25519 public coordinates with private
+ blob magic.
+
+Rebex probes Curve25519 using a public import with the generic private marker but only the public coordinates. Handle that exact shape as public-only. Reject truncated coordinates and incomplete private imports. Both bcrypt suites passed and the mixed-version IMAP test reached Gmail four times over TLS 1.3.
+---
+ dlls/bcrypt/bcrypt_main.c  | 14 ++++++++++----
+ dlls/bcrypt/tests/bcrypt.c | 23 ++++++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/bcrypt/bcrypt_main.c b/dlls/bcrypt/bcrypt_main.c
+index b245365..0235214 100644
+--- a/dlls/bcrypt/bcrypt_main.c
++++ b/dlls/bcrypt/bcrypt_main.c
+@@ -3275,7 +3275,7 @@ static NTSTATUS alloc_ecc_key( struct key *key, enum ecc_curve_id curve_id )
+ }
+ 
+ static NTSTATUS import_ecc_key( enum alg_id alg, enum ecc_curve_id curve, const UCHAR *input, ULONG input_len,
+-                                struct key **ret_key )
++                                BOOL public_blob, struct key **ret_key )
+ {
+     const BCRYPT_ECCKEY_BLOB *blob = (const BCRYPT_ECCKEY_BLOB *)input;
+     UINT32 pub_size, priv_size = 0, set_flags = get_ecc_import_flags( alg );
+@@ -3289,13 +3289,19 @@ static NTSTATUS import_ecc_key( enum alg_id alg, enum ecc_curve_id curve, const
+     if (!(blob_curve = get_ecc_blob_curve( alg, blob, &key_flags ))) blob_curve = curve;
+     if (blob_curve == ECC_CURVE_INVALID) return STATUS_INVALID_PARAMETER;
+ 
+-    size = sizeof(*blob) + blob->cbKey * 2;
++    if (blob->cbKey != key_size) return STATUS_INVALID_PARAMETER;
++    size = sizeof(*blob) + key_size * 2;
++    /* Some Curve25519 clients retain the generic private magic when
++     * passing only the public coordinates as BCRYPT_ECCPUBLIC_BLOB. */
++    if (public_blob && curve == ECC_CURVE_25519 && blob->dwMagic == BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC &&
++        input_len == size)
++        key_flags &= ~KEY_FLAG_PRIVATE;
+     if (key_flags & KEY_FLAG_PRIVATE)
+     {
+         priv = pub + blob->cbKey * 2;
+         size += blob->cbKey;
+     }
+-    if (blob->cbKey != key_size || input_len != size) return STATUS_INVALID_PARAMETER;
++    if (input_len != size) return STATUS_INVALID_PARAMETER;
+ 
+     if ((status = alloc_key( alg, key_flags, &key )) || (status = alloc_ecc_key( key, curve )))
+     {
+@@ -3514,7 +3520,7 @@ static NTSTATUS import_key_pair( const struct algorithm *alg, const WCHAR *type,
+ 
+     if (!wcscmp( type, BCRYPT_ECCPUBLIC_BLOB ) || !wcscmp( type, BCRYPT_ECCPRIVATE_BLOB ))
+     {
+-        status = import_ecc_key( alg->id, alg->curve_id, input, input_len, &key );
++        status = import_ecc_key( alg->id, alg->curve_id, input, input_len, !wcscmp( type, BCRYPT_ECCPUBLIC_BLOB ), &key );
+     }
+     else if (!wcscmp( type, BCRYPT_RSAPUBLIC_BLOB ) || !wcscmp( type, BCRYPT_RSAPRIVATE_BLOB ) ||
+              !wcscmp( type, BCRYPT_RSAFULLPRIVATE_BLOB ))
+diff --git a/dlls/bcrypt/tests/bcrypt.c b/dlls/bcrypt/tests/bcrypt.c
+index cb6a3f5..190d9c6 100644
+--- a/dlls/bcrypt/tests/bcrypt.c
++++ b/dlls/bcrypt/tests/bcrypt.c
+@@ -4004,9 +4004,30 @@ static void test_ECDH(void)
+ 
+     status = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &key2, buf, size, 0);
+     ok(status == STATUS_SUCCESS, "got %#lx\n", status);
++    if (!status) BCryptDestroyKey(key2);
++
++    /* A Curve25519 capability probe passes the public part of a private
++     * blob, including the original magic, to the public import API. */
++    size = sizeof(*blob) + 2 * blob->cbKey;
++    status = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPRIVATE_BLOB, &key2, buf, size, 0);
++    ok(status == STATUS_INVALID_PARAMETER, "got %#lx\n", status);
++    status = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &key2, buf, size - 1, 0);
++    ok(status == STATUS_INVALID_PARAMETER, "got %#lx\n", status);
++    status = BCryptImportKeyPair(alg, NULL, BCRYPT_ECCPUBLIC_BLOB, &key2, buf, size, 0);
++    ok(!status, "got %#lx\n", status);
++    if (!status)
++    {
++        ULONG len;
++
++        status = BCryptExportKey(key2, NULL, BCRYPT_ECCPRIVATE_BLOB, NULL, 0, &len, 0);
++        ok(status == STATUS_INVALID_PARAMETER, "got %#lx\n", status);
++        status = BCryptExportKey(key2, NULL, BCRYPT_ECCPUBLIC_BLOB, buf, size, &len, 0);
++        ok(!status && len == size, "got %#lx, size %lu\n", status, len);
++        ok(blob->dwMagic == BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC, "got %08lx\n", blob->dwMagic);
++        BCryptDestroyKey(key2);
++    }
+ 
+     free( buf );
+-    BCryptDestroyKey(key2);
+     BCryptDestroyKey(key);
+     BCryptCloseAlgorithmProvider(alg, 0);
+ 
+-- 
+2.47.3
+

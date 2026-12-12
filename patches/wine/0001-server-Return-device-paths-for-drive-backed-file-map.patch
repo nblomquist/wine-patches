@@ -1,0 +1,134 @@
+From edf9790ea727683efb1db6120de00b6a69462b7c Mon Sep 17 00:00:00 2001
+From: MailStore Wine project <mailstore-wine@localhost>
+Date: Fri, 11 Dec 2026 15:08:38 -0500
+Subject: [PATCH] server: Return device paths for drive-backed file mappings.
+
+Resolve the DOS drive link before replying to MemoryMappedFilenameInformation. Firebird 4 uses QueryDosDevice to convert this result to a filename and rejects its shared memory when the prefix does not match.
+
+Remove four PSAPI todo markers now passing on i386 and x86_64. Tested with MailStore Home 26.4 portable on Wine 12.0-rc1.
+---
+ dlls/psapi/tests/psapi_main.c |  5 +----
+ server/mapping.c              | 32 ++++++++++++++++++++++++++++----
+ server/object.h               |  1 +
+ server/symlink.c              | 13 +++++++++++++
+ 4 files changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/psapi/tests/psapi_main.c b/dlls/psapi/tests/psapi_main.c
+index d0da63f..e5a847f 100644
+--- a/dlls/psapi/tests/psapi_main.c
++++ b/dlls/psapi/tests/psapi_main.c
+@@ -857,7 +857,6 @@ static void test_GetMappedFileName(void)
+     ret = GetMappedFileNameA(GetCurrentProcess(), base, map_name, sizeof(map_name));
+     ok(ret, "GetMappedFileName error %ld\n", GetLastError());
+     ok(ret > strlen(device_name), "map_name should be longer than device_name\n");
+-    todo_wine
+     ok(memcmp(map_name, device_name, strlen(device_name)) == 0, "map name does not start with a device name: %s\n", map_name);
+ 
+     SetLastError(0xdeadbeef);
+@@ -868,7 +867,6 @@ static void test_GetMappedFileName(void)
+     {
+         ok(memcmp(map_nameW, nt_map_name, lstrlenW(map_nameW)) == 0, "map name does not start with a device name: %s\n", map_name);
+         WideCharToMultiByte(CP_ACP, 0, map_nameW, -1, map_name, MAX_PATH, NULL, NULL);
+-        todo_wine
+         ok(memcmp(map_name, device_name, strlen(device_name)) == 0, "map name does not start with a device name: %s\n", map_name);
+     }
+ 
+@@ -876,7 +874,6 @@ static void test_GetMappedFileName(void)
+     ret = GetMappedFileNameA(GetCurrentProcess(), base + 0x2000, map_name, sizeof(map_name));
+     ok(ret, "GetMappedFileName error %ld\n", GetLastError());
+     ok(ret > strlen(device_name), "map_name should be longer than device_name\n");
+-    todo_wine
+     ok(memcmp(map_name, device_name, strlen(device_name)) == 0, "map name does not start with a device name: %s\n", map_name);
+ 
+     SetLastError(0xdeadbeef);
+@@ -952,7 +949,7 @@ static void test_GetProcessImageFileName(void)
+     {
+         /* Windows returns 2*strlen-1 */
+         ok(ret >= strlen(szImgPath), "szImgPath=\"%s\" ret=%ld\n", szImgPath, ret);
+-        todo_wine ok(!strcmp(szImgPath, szMapPath), "szImgPath=\"%s\" szMapPath=\"%s\"\n", szImgPath, szMapPath);
++        ok(!strcmp(szImgPath, szMapPath), "szImgPath=\"%s\" szMapPath=\"%s\"\n", szImgPath, szMapPath);
+     }
+ 
+     SetLastError(0xdeadbeef);
+diff --git a/server/mapping.c b/server/mapping.c
+index 891d000..305d066 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1868,10 +1868,34 @@ DECL_HANDLER(get_mapping_filename)
+ 
+     if ((view = find_mapped_addr( process, req->addr )) && get_view_nt_name( view, &name ))
+     {
+-        reply->len = name.len;
+-        if (name.len > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
+-        else if (!name.len) set_error( STATUS_FILE_INVALID );
+-        else set_reply_data( name.str, name.len );
++        static const WCHAR prefix[] = {'\\','?','?','\\'};
++        struct unicode_str device = empty_str;
++        struct object *link = NULL;
++        char *data;
++
++        /* MemoryMappedFilenameInformation returns a device path, not a DOS drive name. */
++        if (name.len >= 7 * sizeof(WCHAR) && !memcmp( name.str, prefix, sizeof(prefix) ) &&
++            name.str[5] == ':' && name.str[6] == '\\')
++        {
++            struct unicode_str drive = { name.str, 6 * sizeof(WCHAR) };
++
++            if ((link = get_symlink_target( drive, &device )))
++            {
++                name.str += 6;
++                name.len -= drive.len;
++            }
++            else clear_error();  /* keep the original name for unmapped drives */
++        }
++
++        reply->len = device.len + name.len;
++        if (reply->len > get_reply_max_size()) set_error( STATUS_BUFFER_OVERFLOW );
++        else if (!reply->len) set_error( STATUS_FILE_INVALID );
++        else if ((data = set_reply_data_size( reply->len )))
++        {
++            if (device.len) memcpy( data, device.str, device.len );
++            memcpy( data + device.len, name.str, name.len );
++        }
++        if (link) release_object( link );
+     }
+     else set_error( STATUS_INVALID_ADDRESS );
+ 
+diff --git a/server/object.h b/server/object.h
+index dfd6589..0add195 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -353,6 +353,7 @@ extern void init_threading(void);
+ 
+ /* symbolic link functions */
+ 
++extern struct object *get_symlink_target( struct unicode_str name, struct unicode_str *target );
+ extern struct object *create_root_symlink( struct object *root, struct unicode_str name,
+                                            unsigned int attr, const struct security_descriptor *sd );
+ extern struct object *create_obj_symlink( struct object *root, struct unicode_str name,
+diff --git a/server/symlink.c b/server/symlink.c
+index eb2156f..2fc0f4d 100644
+--- a/server/symlink.c
++++ b/server/symlink.c
+@@ -127,6 +127,19 @@ static struct object *symlink_lookup_name( struct object *obj, struct unicode_st
+     return target;
+ }
+ 
++/* The target remains valid until the caller releases the returned object. */
++struct object *get_symlink_target( struct unicode_str name, struct unicode_str *target )
++{
++    struct object_params params = { .ops = &symlink_ops, .name = name,
++                                    .attr = OBJ_CASE_INSENSITIVE | OBJ_OPENLINK };
++    struct symlink *link = open_named_object( &params );
++
++    if (!link) return NULL;
++    target->str = link->target;
++    target->len = link->len;
++    return &link->obj;
++}
++
+ static void symlink_destroy( struct object *obj )
+ {
+     struct symlink *symlink = (struct symlink *)obj;
+-- 
+2.47.3
+

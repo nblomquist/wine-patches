@@ -1,0 +1,153 @@
+From 433367594450a8c37703b6826fcf7bf090072e85 Mon Sep 17 00:00:00 2001
+From: MailStore Wine project <mailstore-wine@localhost>
+Date: Fri, 11 Dec 2026 15:40:16 -0500
+Subject: [PATCH] ieframe: Stop activation if ShowObject tears down the
+ in-place site.
+
+MailStore Home 26.4 changes the browser client site from ShowObject while opening a folder or Quick Search. SetClientSite releases the in-place site. Do not call GetContainer on the replacement or proceed with UI activation after this happens.
+
+Cover both activation paths in webbrowser tests. Verified search with Wine Mono and .NET 4.8, and message previews with .NET 4.8 and Wine Gecko.
+---
+ dlls/ieframe/oleobject.c        |  6 +++-
+ dlls/ieframe/tests/webbrowser.c | 61 ++++++++++++++++++++++++++++-----
+ 2 files changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ieframe/oleobject.c b/dlls/ieframe/oleobject.c
+index 7c4c211..27b50e5 100644
+--- a/dlls/ieframe/oleobject.c
++++ b/dlls/ieframe/oleobject.c
+@@ -178,6 +178,10 @@ static HRESULT activate_inplace(WebBrowser *This, IOleClientSite *active_site)
+ 
+         IOleClientSite_ShowObject(This->client);
+ 
++        /* ShowObject may call SetClientSite and tear down the in-place site. */
++        if(!This->inplace)
++            return S_OK;
++
+         hres = IOleClientSite_GetContainer(This->client, &container);
+         if(SUCCEEDED(hres)) {
+             if(This->container)
+@@ -207,7 +211,7 @@ static HRESULT activate_ui(WebBrowser *This, IOleClientSite *active_site)
+     if(FAILED(hres))
+         return hres;
+ 
+-    if(This->ui_activated)
++    if(!This->inplace || This->ui_activated)
+         return S_OK;
+ 
+     IOleInPlaceSiteEx_OnUIActivate(This->inplace);
+diff --git a/dlls/ieframe/tests/webbrowser.c b/dlls/ieframe/tests/webbrowser.c
+index 1d82d4f..e66cd34 100644
+--- a/dlls/ieframe/tests/webbrowser.c
++++ b/dlls/ieframe/tests/webbrowser.c
+@@ -1089,9 +1089,16 @@ static HRESULT WINAPI ClientSite_GetContainer(IOleClientSite *iface, IOleContain
+     return S_OK;
+ }
+ 
++static void change_client_site(IWebBrowser2 *unk);
++static BOOL change_site_on_show;
++
+ static HRESULT WINAPI ClientSite_ShowObject(IOleClientSite *iface)
+ {
+     CHECK_EXPECT(ShowObject);
++    if(change_site_on_show) {
++        CHECK_CALLED(Site_GetWindow);
++        change_client_site(wb);
++    }
+     return S_OK;
+ }
+ 
+@@ -2037,23 +2044,16 @@ static void test_ClientSite(IWebBrowser2 *unk, IOleClientSite *client, BOOL stop
+     IOleObject_Release(oleobj);
+ }
+ 
+-static void test_change_ClientSite(IWebBrowser2 *unk)
++static void change_client_site(IWebBrowser2 *unk)
+ {
+-    BOOL old_use_container_olecmd = use_container_olecmd;
+-    IOleClientSite *doc_clientsite;
+-    IOleInPlaceObject *inplace;
+-    IOleCommandTarget *olecmd;
+     IOleObject *oleobj;
+     HRESULT hres;
+-    HWND hwnd;
+ 
+     hres = IWebBrowser2_QueryInterface(unk, &IID_IOleObject, (void**)&oleobj);
+     ok(hres == S_OK, "QueryInterface(IID_OleObject) failed: %08lx\n", hres);
+     if(FAILED(hres))
+         return;
+ 
+-    use_container_olecmd = FALSE;
+-
+     SET_EXPECT(Site_GetWindow);
+     SET_EXPECT(Invoke_AMBIENT_OFFLINEIFNOTCONNECTED);
+     SET_EXPECT(Invoke_AMBIENT_SILENT);
+@@ -2065,6 +2065,19 @@ static void test_change_ClientSite(IWebBrowser2 *unk)
+     CHECK_CALLED(Site_GetWindow);
+     CHECK_CALLED(Invoke_AMBIENT_OFFLINEIFNOTCONNECTED);
+     CHECK_CALLED(Invoke_AMBIENT_SILENT);
++}
++
++static void test_change_ClientSite(IWebBrowser2 *unk)
++{
++    BOOL old_use_container_olecmd = use_container_olecmd;
++    IOleClientSite *doc_clientsite;
++    IOleInPlaceObject *inplace;
++    IOleCommandTarget *olecmd;
++    HRESULT hres;
++    HWND hwnd;
++
++    use_container_olecmd = FALSE;
++    change_client_site(unk);
+ 
+     doc_clientsite = get_dochost(unk);
+     hres = IOleClientSite_QueryInterface(doc_clientsite, &IID_IOleCommandTarget, (void**)&olecmd);
+@@ -4027,6 +4040,36 @@ static void test_WebBrowser_slim_container(void)
+     ok(ref == 0, "ref=%ld, expected 0\n", ref);
+ }
+ 
++static void test_reentrant_ShowObject(LONG verb)
++{
++    IWebBrowser2 *webbrowser = create_webbrowser();
++    ULONG ref;
++
++    if(!webbrowser)
++        return;
++    init_test(webbrowser, 0);
++    test_ClientSite(webbrowser, &ClientSite, FALSE);
++
++    /* The replacement site must not receive GetContainer or OnUIActivate
++     * for an activation that started on the original site. */
++    SET_EXPECT(CanInPlaceActivate);
++    SET_EXPECT(Site_GetWindow);
++    SET_EXPECT(OnInPlaceActivate);
++    SET_EXPECT(GetWindowContext);
++    SET_EXPECT(ShowObject);
++    change_site_on_show = TRUE;
++    call_DoVerb(webbrowser, verb);
++    change_site_on_show = FALSE;
++    CHECK_CALLED(CanInPlaceActivate);
++    CHECK_CALLED(OnInPlaceActivate);
++    CHECK_CALLED(GetWindowContext);
++    CHECK_CALLED(ShowObject);
++
++    test_ClientSite(webbrowser, NULL, FALSE);
++    ref = IWebBrowser2_Release(webbrowser);
++    ok(!ref, "Unexpected refcount %lu.\n", ref);
++}
++
+ static void test_WebBrowser_DoVerb(void)
+ {
+     IWebBrowser2 *webbrowser;
+@@ -4526,6 +4569,8 @@ START_TEST(webbrowser)
+ 
+     trace("Testing WebBrowser DoVerb\n");
+     test_WebBrowser_DoVerb();
++    test_reentrant_ShowObject(OLEIVERB_INPLACEACTIVATE);
++    test_reentrant_ShowObject(OLEIVERB_SHOW);
+     trace("Testing WebBrowser (with close)...\n");
+     test_WebBrowser(TEST_DOWNLOAD, TRUE);
+     trace("Testing WebBrowser w/o container-based olecmd...\n");
+-- 
+2.47.3
+

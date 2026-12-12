@@ -1,0 +1,249 @@
+--- a/mono/metadata/cominterop.c
++++ b/mono/metadata/cominterop.c
+@@ -452,7 +452,7 @@
+ }
+ 
+ static int
+-cominterop_get_com_slot_begin (MonoClass* klass)
++cominterop_get_interface_type (MonoClass* klass)
+ {
+ 	ERROR_DECL (error);
+ 	MonoCustomAttrInfo *cinfo = NULL;
+@@ -467,7 +467,13 @@
+ 			mono_custom_attrs_free (cinfo);
+ 	}
+ 
+-	if (itf_attr && itf_attr->intType == 1)
++	return itf_attr ? itf_attr->intType : 0; /* InterfaceIsDual */
++}
++
++static int
++cominterop_get_com_slot_begin (MonoClass* klass)
++{
++	if (cominterop_get_interface_type (klass) == 1)
+ 		return 3; /* 3 methods in IUnknown*/
+ 	else
+ 		return 7; /* 7 methods in IDispatch*/
+@@ -1145,6 +1151,65 @@
+ 	return FALSE;
+ }
+ 
++#if defined (HOST_WIN32) && !defined (DISABLE_JIT)
++static gboolean cominterop_get_dispid_attr (MonoMethod *method, MonoProperty *prop, gint32 *dispid);
++
++/* A dispatch-only declaration can omit, reorder or overload members. It
++ * describes Automation calls, not slots beyond IDispatch's seven methods. */
++static void
++cominterop_emit_dispatch_call (MonoMethodBuilder *mb, MonoMethod *method, MonoMethodSignature *sig)
++{
++	ERROR_DECL (error);
++	MonoMethod *invoke = mono_class_get_method_from_name_checked (mono_class_get_com_object_class (),
++		"InvokeTypedMember", 6, 0, error);
++	if (!is_ok (error)) {
++		mono_mb_emit_exception_for_error (mb, error);
++		mono_error_cleanup (error);
++		return;
++	}
++	if (!invoke || (method->iflags & METHOD_IMPL_ATTRIBUTE_PRESERVE_SIG)) {
++		mono_mb_emit_exception (mb, "NotSupportedException", g_strdup ("Unsupported IDispatch wrapper"));
++		return;
++	}
++	for (int i = 0; i <= sig->param_count; ++i) {
++		MonoType *t = i ? sig->params [i - 1] : sig->ret;
++		if (t->byref || t->type == MONO_TYPE_PTR || t->type == MONO_TYPE_FNPTR || t->type == MONO_TYPE_TYPEDBYREF) {
++			mono_mb_emit_exception (mb, "NotSupportedException", g_strdup ("IDispatch by-reference or pointer signature"));
++			return;
++		}
++	}
++
++	MonoProperty *prop = mono_get_property_from_method (method);
++	gint32 id = 0;
++	mono_mb_emit_ldarg (mb, 0);
++	mono_mb_emit_ptr (mb, m_class_get_byval_arg (method->klass));
++	mono_mb_emit_icall (mb, cominterop_type_from_handle);
++	if (cominterop_get_dispid_attr (method, NULL, &id) || (prop && cominterop_get_dispid_attr (method, prop, &id)))
++		mono_mb_emit_byte (mb, CEE_LDNULL);
++	else
++		mono_mb_emit_ldstr (mb, g_strdup (prop ? prop->name : method->name));
++	mono_mb_emit_icon (mb, id);
++	mono_mb_emit_icon (mb, !prop ? DISPATCH_METHOD : prop->get == method ? DISPATCH_PROPERTYGET : DISPATCH_PROPERTYPUT);
++	mono_mb_emit_icon (mb, sig->param_count);
++	mono_mb_emit_op (mb, CEE_NEWARR, mono_defaults.object_class);
++	for (int i = 0; i < sig->param_count; ++i) {
++		mono_mb_emit_byte (mb, CEE_DUP);
++		mono_mb_emit_icon (mb, i);
++		mono_mb_emit_ldarg (mb, i + 1);
++		if (!MONO_TYPE_IS_REFERENCE (sig->params [i]))
++			mono_mb_emit_op (mb, CEE_BOX, mono_class_from_mono_type_internal (sig->params [i]));
++		mono_mb_emit_byte (mb, CEE_STELEM_REF);
++	}
++	mono_mb_emit_icon (mb, !MONO_TYPE_IS_VOID (sig->ret));
++	mono_mb_emit_managed_call (mb, invoke, NULL);
++	if (MONO_TYPE_IS_VOID (sig->ret))
++		mono_mb_emit_byte (mb, CEE_POP);
++	else
++		mono_mb_emit_op (mb, CEE_UNBOX_ANY, mono_class_from_mono_type_internal (sig->ret));
++	mono_mb_emit_byte (mb, CEE_RET);
++}
++#endif
++
+ /**
+  * mono_cominterop_get_native_wrapper:
+  * \param method managed method
+@@ -1208,6 +1273,11 @@
+ 			mono_mb_emit_exception_for_error (mb, error);
+ 			mono_error_cleanup (error);
+ 		}
++#ifdef HOST_WIN32
++		else if (MONO_CLASS_IS_INTERFACE_INTERNAL (method->klass) && cominterop_get_interface_type (method->klass) == 2) {
++			cominterop_emit_dispatch_call (mb, method, sig);
++		}
++#endif
+ 		else {
+ 			MonoMethod *adjusted_method;
+ 			int retval = 0;
+@@ -2627,7 +2697,7 @@
+ }
+ 
+ static gboolean
+-cominterop_get_method_dispid_attr (MonoMethod* method, gint32* dispid)
++cominterop_get_dispid_attr (MonoMethod *method, MonoProperty *prop, gint32 *dispid)
+ {
+ 	ERROR_DECL (error);
+ 	gboolean ret = FALSE;
+@@ -2639,7 +2709,8 @@
+ 
+ 	MONO_STATIC_POINTER_INIT_END (MonoClass, ComDispIdAttribute)
+ 
+-	cinfo = mono_custom_attrs_from_method_checked (method, error);
++	cinfo = prop ? mono_custom_attrs_from_property_checked (method->klass, prop, error)
++	             : mono_custom_attrs_from_method_checked (method, error);
+ 	mono_error_assert_ok (error);
+ 	if (cinfo) {
+ 		MonoObject *result = mono_custom_attrs_get_attr_checked (cinfo, ComDispIdAttribute, error);
+@@ -3051,7 +3122,7 @@
+ 			else
+ 				methods [i].type = ccw_method_method;
+ 
+-			if (!cominterop_get_method_dispid_attr (method, &methods [i].dispid))
++			if (!cominterop_get_dispid_attr (method, NULL, &methods [i].dispid))
+ 				methods [i].dispid = 0x60000000 | ((depth - methods [i].dispid) << 16) | j;
+ 		}
+ 
+--- a/mcs/class/corlib/System/__ComObject.cs
++++ b/mcs/class/corlib/System/__ComObject.cs
+@@ -224,6 +224,79 @@
+ 			}
+ 		}
+ 
++#if PLATFORM_WINDOWS && FEATURE_COMINTEROP
++		// Called by the native COM wrapper for InterfaceIsIDispatch only.
++		internal object InvokeTypedMember (Type type, string name, int id, int flags, object[] args, bool wantResult)
++		{
++			try {
++				return InvokeDispatch (GetInterface (type), name, id, flags, args,
++					Globalization.CultureInfo.CurrentCulture.LCID, wantResult);
++			} finally {
++				GC.KeepAlive (this);
++			}
++		}
++
++		[UnmanagedFunctionPointer (CallingConvention.StdCall)]
++		unsafe delegate int GetIDsOfNames (IntPtr self, Guid* iid, char** names, int count, int lcid, int* dispid);
++
++		[UnmanagedFunctionPointer (CallingConvention.StdCall)]
++		unsafe delegate int Invoke (IntPtr self, int id, Guid* iid, int lcid, ushort flags,
++			DispatchParams* parameters, Variant* result, IntPtr exception, IntPtr argError);
++
++		struct DispatchParams
++		{
++			internal unsafe Variant* args;
++			internal unsafe int* named;
++			internal int count, namedCount;
++		}
++
++		// Use the interface supplied by the typed wrapper, or the object's
++		// default IDispatch for reflection. Neither path requires a type library.
++		internal static unsafe object InvokeDispatch (IntPtr disp, string name, int id, int flags,
++			object[] args, int lcid, bool wantResult)
++		{
++			Guid iid = Guid.Empty;
++			IntPtr table = Marshal.ReadIntPtr (disp);
++			if (name != null) {
++				var lookup = (GetIDsOfNames) Marshal.GetDelegateForFunctionPointer (
++					Marshal.ReadIntPtr (table, 5 * IntPtr.Size), typeof (GetIDsOfNames));
++				fixed (char* text = name) {
++					char* member = text;
++					Marshal.ThrowExceptionForHR (lookup (disp, &iid, &member, 1, lcid, &id));
++				}
++			}
++
++			var invoke = (Invoke) Marshal.GetDelegateForFunctionPointer (
++				Marshal.ReadIntPtr (table, 6 * IntPtr.Size), typeof (Invoke));
++			int count = args == null ? 0 : args.Length;
++			var variants = new Variant [count];
++			Variant result = default (Variant);
++			try {
++				for (int i = 0; i < count; ++i) {
++					object arg = args [count - 1 - i];
++					if (arg == Reflection.Missing.Value)
++						arg = new ErrorWrapper (unchecked ((int)0x80020004)); // DISP_E_PARAMNOTFOUND
++					variants [i].SetValue (arg);
++				}
++				fixed (Variant* first = variants) {
++					var parameters = new DispatchParams { args = first, count = count };
++					int put = -3; // DISPID_PROPERTYPUT
++					if ((flags & 12) != 0) {
++						parameters.named = &put;
++						parameters.namedCount = 1;
++					}
++					Marshal.ThrowExceptionForHR (invoke (disp, id, &iid, lcid, (ushort)flags,
++						&parameters, wantResult ? &result : null, IntPtr.Zero, IntPtr.Zero));
++					return wantResult ? result.GetValue () : null;
++				}
++			} finally {
++				result.Clear ();
++				for (int i = 0; i < count; ++i)
++					variants [i].Clear ();
++			}
++		}
++#endif
++
+ 		internal static Guid IID_IUnknown
+ 		{
+ 			get
+--- a/mcs/class/referencesource/mscorlib/system/rttype.cs
++++ b/mcs/class/referencesource/mscorlib/system/rttype.cs
+@@ -4682,6 +4682,32 @@
+ 
+             #region COM Interop
+ #if FEATURE_COMINTEROP && FEATURE_USE_LCID
++#if MONO && PLATFORM_WINDOWS && !FULL_AOT_RUNTIME && !DISABLE_REMOTING
++            // Mono's COM proxies report System.__ComObject, which need not
++            // have the ComImport flag used by Type.IsCOMObject.
++            if (target != null && Marshal.IsComObject(target))
++            {
++                if (name == null)
++                    throw new ArgumentNullException("name");
++                if ((namedParams != null && namedParams.Length != 0) ||
++                    (modifiers != null && modifiers.Length != 0))
++                    throw new NotSupportedException("Named or by-reference IDispatch arguments");
++                int flags = 0;
++                if ((bindingFlags & BindingFlags.InvokeMethod) != 0) flags |= 1;
++                if ((bindingFlags & BindingFlags.GetProperty) != 0) flags |= 2;
++                if ((bindingFlags & (BindingFlags.SetProperty | BindingFlags.PutDispProperty)) != 0) flags |= 4;
++                if ((bindingFlags & BindingFlags.PutRefDispProperty) != 0) flags |= 8;
++                if (flags == 0 || (flags > 3 && flags != 4 && flags != 8))
++                    throw new ArgumentException("Invalid IDispatch operation", "bindingFlags");
++                IntPtr dispatch = Marshal.GetIDispatchForObject(target);
++                try {
++                    return __ComObject.InvokeDispatch(dispatch, name, 0, flags, providedArgs,
++                        culture == null ? 0x0409 : culture.LCID, flags <= 3 && (bindingFlags & BindingFlags.IgnoreReturn) == 0);
++                } finally {
++                    Marshal.Release(dispatch);
++                }
++            }
++#endif
+             if (target != null && target.GetType().IsCOMObject)
+             {
+                 #region Preconditions

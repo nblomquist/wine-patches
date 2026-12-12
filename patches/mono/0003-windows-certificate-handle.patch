@@ -1,0 +1,400 @@
+--- a/mcs/class/System/Mono/SystemCertificateProvider.cs
++++ b/mcs/class/System/Mono/SystemCertificateProvider.cs
+@@ -44,7 +44,7 @@
+ 
+ namespace Mono
+ {
+-	class SystemCertificateProvider : ISystemCertificateProvider
++	partial class SystemCertificateProvider : ISystemCertificateProvider
+ 	{
+ #if MONO_FEATURE_BTLS || MONO_FEATURE_APPLETLS
+ 		public MonoTlsProvider Provider {
+--- a/mcs/class/System/System.Security.Cryptography.X509Certificates/X509ChainImplMono.cs
++++ b/mcs/class/System/System.Security.Cryptography.X509Certificates/X509ChainImplMono.cs
+@@ -114,6 +114,13 @@
+ 		{
+ 		}
+ 
++		protected virtual X509ChainStatusFlags BuildAndValidate (X509Certificate2 certificate)
++		{
++			var flag = BuildChainFrom (certificate);
++			ValidateChain (flag);
++			return flag;
++		}
++
+ 		[MonoTODO ("Not totally RFC3280 compliant, but neither is MS implementation...")]
+ 		public override bool Build (X509Certificate2 certificate)
+ 		{
+@@ -123,8 +130,7 @@
+ 			Reset ();
+ 			X509ChainStatusFlags flag;
+ 			try {
+-				flag = BuildChainFrom (certificate);
+-				ValidateChain (flag);
++				flag = BuildAndValidate (certificate);
+ 			}
+ 			catch (CryptographicException ce) {
+ 				throw new ArgumentException ("certificate", ce);
+--- a/mcs/class/System/System.Security.Cryptography.X509Certificates/X509Helper2.cs
++++ b/mcs/class/System/System.Security.Cryptography.X509Certificates/X509Helper2.cs
+@@ -46,7 +46,7 @@
+ 
+ namespace System.Security.Cryptography.X509Certificates
+ {
+-	internal static class X509Helper2
++	internal static partial class X509Helper2
+ 	{
+ 		/*
+ 		 * This is used by X509ChainImplMono
+@@ -65,9 +65,13 @@
+ 			return new MX.X509Certificate (certificate.RawData);
+ 		}
+ 
++		static partial void CreatePlatformChain (bool machine, ref X509ChainImpl chain);
++
+ 		internal static X509ChainImpl CreateChainImpl (bool useMachineContext)
+ 		{
+-			return new X509ChainImplMono (useMachineContext);
++			X509ChainImpl chain = null;
++			CreatePlatformChain (useMachineContext, ref chain);
++			return chain ?? new X509ChainImplMono (useMachineContext);
+ 		}
+ 
+ 		public static bool IsValid (X509ChainImpl impl)
+--- /dev/null
++++ b/mcs/class/System/System.Security.Cryptography.X509Certificates/X509Windows.cs
+@@ -0,0 +1,240 @@
++using System;
++using System.Runtime.InteropServices;
++using System.Security.Cryptography;
++using System.Security.Cryptography.X509Certificates;
++using Microsoft.Win32.SafeHandles;
++
++namespace Mono {
++	partial class SystemCertificateProvider : INativeCertificateProvider
++	{
++		// BTLS handles are not Windows CERT_CONTEXT pointers. Keep a separate
++		// context for callers that pass the public Handle to CryptoAPI.
++		sealed class CertContext : SafeHandleZeroOrMinusOneIsInvalid
++		{
++			private CertContext () : base (true) {}
++
++			[DllImport ("crypt32", SetLastError = true)]
++			internal static extern CertContext CertCreateCertificateContext (int encoding, byte[] data, int size);
++
++			[DllImport ("crypt32")]
++			internal static extern CertContext CertDuplicateCertificateContext (IntPtr context);
++
++			[DllImport ("crypt32")]
++			static extern bool CertFreeCertificateContext (IntPtr context);
++
++			protected override bool ReleaseHandle ()
++			{
++				return CertFreeCertificateContext (handle);
++			}
++		}
++
++		[StructLayout (LayoutKind.Sequential)]
++		struct CertContextData
++		{
++			internal uint Encoding;
++			internal IntPtr Data;
++			internal int Size;
++		}
++
++		SafeHandle INativeCertificateProvider.CreateContext (byte[] der)
++		{
++			var native = CertContext.CertCreateCertificateContext (1, der, der.Length);
++			if (native.IsInvalid)
++				throw new CryptographicException (Marshal.GetLastWin32Error ());
++			return native;
++		}
++
++		X509CertificateImpl INativeCertificateProvider.ImportContext (IntPtr handle, out SafeHandle context)
++		{
++			if (handle == IntPtr.Zero)
++				throw new ArgumentException (nameof (handle));
++			var native = CertContext.CertDuplicateCertificateContext (handle);
++			try {
++				if (native.IsInvalid)
++					throw new CryptographicException ("Invalid certificate context");
++				var data = Marshal.PtrToStructure<CertContextData> (native.DangerousGetHandle ());
++				var der = new byte[data.Size];
++				Marshal.Copy (data.Data, der, 0, der.Length);
++				context = native;
++				return Import (der);
++			} catch {
++				native.Dispose ();
++				throw;
++			}
++		}
++	}
++}
++
++namespace System.Security.Cryptography.X509Certificates {
++	static partial class X509Helper2
++	{
++		static partial void CreatePlatformChain (bool machine, ref X509ChainImpl chain)
++		{
++			chain = new X509ChainImplWindows (machine);
++		}
++	}
++
++	sealed class X509ChainImplWindows : X509ChainImplMono
++	{
++		readonly bool machine;
++
++		internal X509ChainImplWindows (bool machine) : base (machine)
++		{
++			this.machine = machine;
++		}
++
++		public override IntPtr Handle => chain?.DangerousGetHandle () ?? IntPtr.Zero;
++
++		public override void Reset ()
++		{
++			chain?.Dispose ();
++			chain = null;
++			base.Reset ();
++		}
++
++		// CryptoAPI can validate EC signatures and exposes the chain context
++		// required by Windows clients for their own SSL policy checks.
++		sealed class ChainHandle : SafeHandleZeroOrMinusOneIsInvalid
++		{
++			private ChainHandle () : base (true) {}
++
++			[DllImport ("crypt32")]
++			static extern void CertFreeCertificateChain (IntPtr handle);
++
++			protected override bool ReleaseHandle ()
++			{
++				CertFreeCertificateChain (handle);
++				return true;
++			}
++		}
++
++		ChainHandle chain;
++
++		[StructLayout (LayoutKind.Sequential)]
++		struct UsageMatch {
++			public int MatchType, Count;
++			public IntPtr Oids;
++
++			public void Init (OidCollection values)
++			{
++				if (values.Count == 0)
++					return;
++				Oids = Marshal.AllocHGlobal (checked (values.Count * IntPtr.Size));
++				foreach (Oid oid in values) {
++					Marshal.WriteIntPtr (Oids, Count * IntPtr.Size, Marshal.StringToHGlobalAnsi (oid.Value));
++					Count++;
++				}
++			}
++
++			public void Free ()
++			{
++				for (int i = 0; i < Count; i++)
++					Marshal.FreeHGlobal (Marshal.ReadIntPtr (Oids, i * IntPtr.Size));
++				Marshal.FreeHGlobal (Oids);
++			}
++		}
++
++		[StructLayout (LayoutKind.Sequential)]
++		struct ChainParameters {
++			public int Size;
++			public UsageMatch Usage, Issuance;
++			public uint Timeout, CheckFreshness, Freshness;
++			public IntPtr CacheResync;
++		}
++
++		// CERT_CHAIN_CONTEXT and CERT_SIMPLE_CHAIN share this prefix.
++		[StructLayout (LayoutKind.Sequential)]
++		struct ChainHeader {
++			public int Size;
++			public X509ChainStatusFlags Errors;
++			public int Info, Count;
++			public IntPtr Items;
++		}
++
++		[StructLayout (LayoutKind.Sequential)]
++		struct ChainElement {
++			public int Size;
++			public IntPtr Certificate;
++			public X509ChainStatusFlags Errors;
++		}
++
++		[DllImport ("crypt32", SetLastError = true)]
++		static extern IntPtr CertOpenStore (IntPtr provider, int encoding, IntPtr crypt, int flags, IntPtr param);
++
++		[DllImport ("crypt32")]
++		static extern bool CertCloseStore (IntPtr store, int flags);
++
++		[DllImport ("crypt32", SetLastError = true)]
++		static extern bool CertAddCertificateContextToStore (IntPtr store, IntPtr cert, int disposition, IntPtr copy);
++
++		[DllImport ("crypt32", SetLastError = true)]
++		static extern bool CertGetCertificateChain (IntPtr engine, IntPtr cert, ref long time, IntPtr store,
++			ref ChainParameters parameters, uint flags, IntPtr reserved, out ChainHandle result);
++
++		protected override X509ChainStatusFlags BuildAndValidate (X509Certificate2 certificate)
++		{
++			uint flags = 0;
++			if (ChainPolicy.RevocationMode != X509RevocationMode.NoCheck) {
++				switch (ChainPolicy.RevocationFlag) {
++				case X509RevocationFlag.EndCertificateOnly: flags = 0x10000000; break;
++				case X509RevocationFlag.EntireChain: flags = 0x20000000; break;
++				case X509RevocationFlag.ExcludeRoot: flags = 0x40000000; break;
++				default: throw new ArgumentException ("RevocationFlag");
++				}
++				if (ChainPolicy.RevocationMode == X509RevocationMode.Offline)
++					flags |= 0x80000000;
++			}
++			var parameters = new ChainParameters {
++				Size = Marshal.SizeOf<ChainParameters> (),
++				Timeout = checked ((uint)ChainPolicy.UrlRetrievalTimeout.TotalMilliseconds)
++			};
++			var engine = machine ? new IntPtr (1) : IntPtr.Zero;
++			long time = ChainPolicy.VerificationTime.ToFileTimeUtc ();
++			IntPtr store = CertOpenStore (new IntPtr (2), 0, IntPtr.Zero, 0, IntPtr.Zero); // CERT_STORE_PROV_MEMORY
++			if (store == IntPtr.Zero)
++				throw new CryptographicException (Marshal.GetLastWin32Error ());
++			try {
++				foreach (X509Certificate2 extra in ChainPolicy.ExtraStore) {
++					if (!CertAddCertificateContextToStore (store, extra.Handle, 4, IntPtr.Zero)) // CERT_STORE_ADD_ALWAYS
++						throw new CryptographicException (Marshal.GetLastWin32Error ());
++					GC.KeepAlive (extra);
++				}
++				parameters.Usage.Init (ChainPolicy.ApplicationPolicy);
++				parameters.Issuance.Init (ChainPolicy.CertificatePolicy);
++				if (!CertGetCertificateChain (engine, certificate.Handle, ref time, store, ref parameters,
++					flags, IntPtr.Zero, out chain))
++					throw new CryptographicException (Marshal.GetLastWin32Error ());
++				GC.KeepAlive (certificate);
++			} finally {
++				parameters.Usage.Free ();
++				parameters.Issuance.Free ();
++				CertCloseStore (store, 0);
++			}
++
++			var context = Marshal.PtrToStructure<ChainHeader> (Handle);
++			if (context.Count != 1)
++				throw new CryptographicException ("Missing certificate chain");
++			var simple = Marshal.PtrToStructure<ChainHeader> (Marshal.ReadIntPtr (context.Items));
++			if (simple.Count < 1)
++				throw new CryptographicException ("Empty certificate chain");
++			var errors = context.Errors | simple.Errors;
++			for (int i = 0; i < simple.Count; i++) {
++				var item = Marshal.PtrToStructure<ChainElement> (Marshal.ReadIntPtr (simple.Items, i * IntPtr.Size));
++				ChainElements.Add (new X509Certificate2 (item.Certificate));
++				ChainElements[i].StatusFlags = item.Errors;
++				ChainElements[i].UncompressFlags ();
++				foreach (var error in ChainElements[i].ChainElementStatus)
++					errors &= ~error.Status;
++			}
++			GC.KeepAlive (chain);
++			return errors;
++		}
++
++		protected override void Dispose (bool disposing)
++		{
++			if (disposing)
++				Reset ();
++			base.Dispose (disposing);
++		}
++	}
++}
+--- a/mcs/class/System/win32_net_4_x_System.dll.sources
++++ b/mcs/class/System/win32_net_4_x_System.dll.sources
+@@ -2,6 +2,7 @@
+ #include corefx.windows.sources
+ 
+ Mono.Btls/MonoBtlsX509LookupWinCrypto.cs
++System.Security.Cryptography.X509Certificates/X509Windows.cs
+ 
+ System.Net.NetworkInformation/Win32UnixFactoryPal.cs
+ 
+--- a/mcs/class/corlib/Mono/ISystemCertificateProvider.cs
++++ b/mcs/class/corlib/Mono/ISystemCertificateProvider.cs
+@@ -24,11 +24,19 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ // THE SOFTWARE.
+ using System;
++using System.Runtime.InteropServices;
+ using System.Security.Cryptography.X509Certificates;
+ using Microsoft.Win32.SafeHandles;
+ 
+ namespace Mono
+ {
++	// Optional bridge for platforms with their own public certificate handle.
++	interface INativeCertificateProvider
++	{
++		SafeHandle CreateContext (byte[] der);
++		X509CertificateImpl ImportContext (IntPtr handle, out SafeHandle context);
++	}
++
+ 	interface ISystemCertificateProvider
+ 	{
+ 		X509CertificateImpl Import (byte[] data,
+--- a/mcs/class/corlib/System.Security.Cryptography.X509Certificates/X509Certificate.cs
++++ b/mcs/class/corlib/System.Security.Cryptography.X509Certificates/X509Certificate.cs
+@@ -54,6 +54,7 @@
+ #region CoreFX Implementation
+ 
+ 		X509CertificateImpl impl;
++		SafeHandle context;
+ 		volatile byte[] lazyCertHash;
+ 		volatile byte[] lazySerialNumber;
+ 		volatile string lazyIssuer;
+@@ -66,6 +67,7 @@
+ 
+ 		public virtual void Reset ()
+ 		{
++			System.Threading.Interlocked.Exchange (ref context, null)?.Dispose ();
+ 			if (impl != null) {
+ 				impl.Dispose ();
+ 				impl = null;
+@@ -132,7 +134,10 @@
+ 
+ 		public X509Certificate (IntPtr handle)
+ 		{
+-			throw new PlatformNotSupportedException ("Initializing `X509Certificate` from native handle is not supported.");
++			var provider = X509Helper.NativeProvider;
++			if (provider == null)
++				throw new PlatformNotSupportedException ("Initializing `X509Certificate` from native handle is not supported.");
++			impl = provider.ImportContext (handle, out context);
+ 		}
+ 
+ 		internal X509Certificate (X509CertificateImpl impl)
+@@ -222,9 +227,17 @@
+ 
+ 		public IntPtr Handle {
+ 			get {
+-				if (X509Helper.IsValid (impl))
+-					return impl.Handle;
+-				return IntPtr.Zero;
++				if (!X509Helper.IsValid (impl))
++					return IntPtr.Zero;
++				if (context == null) {
++					var provider = X509Helper.NativeProvider;
++					if (provider == null)
++						return impl.Handle;
++					var native = provider.CreateContext (impl.RawData);
++					if (System.Threading.Interlocked.CompareExchange (ref context, native, null) != null)
++						native.Dispose ();
++				}
++				return context.DangerousGetHandle ();
+ 			}
+ 		}
+ 
+--- a/mcs/class/corlib/System.Security.Cryptography.X509Certificates/X509Helper.cs
++++ b/mcs/class/corlib/System.Security.Cryptography.X509Certificates/X509Helper.cs
+@@ -43,6 +43,8 @@
+ 	static partial class X509Helper
+ 	{
+ 		static ISystemCertificateProvider CertificateProvider => DependencyInjector.SystemProvider.CertificateProvider;
++
++		internal static INativeCertificateProvider NativeProvider => CertificateProvider as INativeCertificateProvider;
+ 
+ 		public static X509CertificateImpl InitFromCertificate (X509Certificate cert)
+ 		{
