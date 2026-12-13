@@ -2,7 +2,9 @@
 
 > [!IMPORTANT]
 > **These patches are AI-generated and intended for local use.**
-> WineHQ does not accept AI-generated submissions.
+> WineHQ [does not accept LLM-generated code](https://gitlab.winehq.org/winehq/winehq/-/wikis/home#no-llm-generated-code).
+> See Wine’s [Developer FAQ](https://gitlab.winehq.org/wine/wine/-/wikis/Developer-FAQ#copyright-issues)
+> and [Clean Room Guidelines](https://gitlab.winehq.org/wine/wine/-/wikis/Clean-Room-Guidelines).
 
 Compatibility patches for [Wine](patches/wine/) and [Wine Mono](patches/mono/),
 organized by the runtime they modify. The application notes below describe
