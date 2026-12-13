@@ -1,5 +1,9 @@
 # Wine Patches
 
+> [!IMPORTANT]
+> **These patches are AI-generated and intended for local use.**
+> WineHQ does not accept AI-generated submissions.
+
 Compatibility patches for [Wine](patches/wine/) and [Wine Mono](patches/mono/),
 organized by the runtime they modify. The application notes below describe
 where each fix was tested. Other applications that use the same Windows APIs
@@ -59,6 +63,3 @@ git -C "$WINE_MONO_SRC/mono" apply "$PWD"/patches/mono/*.patch
 
 For the tested Mono setup, rebuild the x86 native runtime, `mscorlib.dll`
 and `System.dll` for Windows. Rebuilding Wine alone won't apply the Mono fixes.
-
-These are local, AI-generated patches. WineHQ does not accept AI-generated
-submissions.
